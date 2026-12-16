@@ -1,0 +1,150 @@
+From aa5e4bce0a332580fc7520dd12bc8ae04ad3c7f1 Mon Sep 17 00:00:00 2001
+From: rrwinterton <rrwinterton@gmail.com>
+Date: Wed, 16 Dec 2026 10:19:45 -0700
+Subject: [PATCH] [wasm][turboshaft] Implement TraceInstruction
+
+---
+ src/compiler/backend/instruction-selector.cc  |  7 +++++++
+ .../backend/x64/instruction-selector-x64.cc   |  6 ++++--
+ src/compiler/turboshaft/assembler.h           |  4 ++++
+ src/compiler/turboshaft/operations.h          | 21 +++++++++++++++++++
+ .../turboshaft/value-numbering-reducer.h      |  4 ++++
+ .../wasm-in-js-inlining-reducer-inl.h         |  4 +++-
+ src/wasm/turboshaft-graph-interface.cc        |  2 +-
+ 7 files changed, 44 insertions(+), 4 deletions(-)
+
+diff --git a/src/compiler/backend/instruction-selector.cc b/src/compiler/backend/instruction-selector.cc
+index f7f23ab3914..00618b02bd7 100644
+--- a/src/compiler/backend/instruction-selector.cc
++++ b/src/compiler/backend/instruction-selector.cc
+@@ -4213,6 +4213,13 @@ void InstructionSelector::VisitNode(OpIndex node) {
+     case Opcode::kComment:
+       return VisitComment(node);
+ 
++    case Opcode::kTraceInstruction:
++#if V8_TARGET_ARCH_X64
++      return VisitTraceInstruction(node);
++#else
++      return;
++#endif
++
+ #if V8_ENABLE_SIMD128
+     case Opcode::kSimd128Constant: {
+       const Simd128ConstantOp& constant = op.Cast<Simd128ConstantOp>();
+diff --git a/src/compiler/backend/x64/instruction-selector-x64.cc b/src/compiler/backend/x64/instruction-selector-x64.cc
+index 53c60bfe419..79110071835 100644
+--- a/src/compiler/backend/x64/instruction-selector-x64.cc
++++ b/src/compiler/backend/x64/instruction-selector-x64.cc
+@@ -1079,8 +1079,10 @@ void VisitMinOrMax(InstructionSelector* selector, OpIndex node,
+ }  // namespace
+ 
+ void InstructionSelector::VisitTraceInstruction(OpIndex node) {
+-  // Currently not used by Turboshaft.
+-  UNIMPLEMENTED();
++  X64OperandGenerator g(this);
++  const TraceInstructionOp& trace = Cast<TraceInstructionOp>(node);
++  Emit(kX64TraceInstruction, g.NoOutput(),
++       g.TempImmediate(static_cast<int32_t>(trace.markid)));
+ }
+ 
+ void InstructionSelector::VisitStackSlot(OpIndex node) {
+diff --git a/src/compiler/turboshaft/assembler.h b/src/compiler/turboshaft/assembler.h
+index 015cbfe9959..3b024eb0556 100644
+--- a/src/compiler/turboshaft/assembler.h
++++ b/src/compiler/turboshaft/assembler.h
+@@ -3002,6 +3002,10 @@ class AssemblerOpInterface : public Next {
+ 
+   OpIndex Pause() { return ReduceIfReachablePause(); }
+ 
++  OpIndex TraceInstruction(uint32_t markid) {
++    return ReduceIfReachableTraceInstruction(markid);
++  }
++
+   OpIndex Load(OpIndex base, OptionalOpIndex index, LoadOp::Kind kind,
+                MemoryRepresentation loaded_rep,
+                RegisterRepresentation result_rep, int32_t offset = 0,
+diff --git a/src/compiler/turboshaft/operations.h b/src/compiler/turboshaft/operations.h
+index b89542664e8..3ebca526026 100644
+--- a/src/compiler/turboshaft/operations.h
++++ b/src/compiler/turboshaft/operations.h
+@@ -353,6 +353,7 @@ using Variable = SnapshotTable<OpIndex, VariableData>::Key;
+   V(Dead)                                    \
+   V(AbortCSADcheck)                          \
+   V(Pause)                                   \
++  V(TraceInstruction)                        \
+   IF_HARDWARE_SANDBOX(V, SwitchSandboxMode)
+ 
+ // TODO(dmercadier): StringToCaseIntl is not a JS but rather a Simplified
+@@ -3816,6 +3817,26 @@ struct PauseOp : FixedArityOperationT<0, PauseOp> {
+   auto options() const { return std::tuple{}; }
+ };
+ 
++// Emits a native trace-marker instruction carrying `markid` for external
++// hardware/simulator tracers without altering WebAssembly semantics.
++struct TraceInstructionOp : FixedArityOperationT<0, TraceInstructionOp> {
++  uint32_t markid;
++
++  // Trace markers have no dataflow outputs and must not be optimized away.
++  static constexpr OpEffects effects = OpEffects().RequiredWhenUnused();
++
++  explicit TraceInstructionOp(uint32_t markid) : markid(markid) {}
++
++  base::Vector<const RegisterRepresentation> outputs_rep() const { return {}; }
++
++  base::Vector<const MaybeRegisterRepresentation> inputs_rep(
++      ZoneVector<MaybeRegisterRepresentation>& storage) const {
++    return {};
++  }
++
++  auto options() const { return std::tuple{markid}; }
++};
++
+ // Store `value` to: base + offset + index * 2^element_size_log2.
+ // For Kind::tagged_base: subtract kHeapObjectTag,
+ //                        `base` has to be the object start.
+diff --git a/src/compiler/turboshaft/value-numbering-reducer.h b/src/compiler/turboshaft/value-numbering-reducer.h
+index 47757b83122..53f7fbdb80f 100644
+--- a/src/compiler/turboshaft/value-numbering-reducer.h
++++ b/src/compiler/turboshaft/value-numbering-reducer.h
+@@ -149,6 +149,10 @@ class ValueNumberingReducer : public Next {
+       /* We don't want to GVN comments. */
+       return false;
+     }
++    if constexpr (opcode == Opcode::kTraceInstruction) {
++      /* We don't want to GVN trace markers. */
++      return false;
++    }
+     if constexpr (std::is_same_v<Op, PendingLoopPhiOp>) {
+       // Cannot GVN PendingLoopPhis because we are missing the backedge input.
+       return false;
+diff --git a/src/compiler/turboshaft/wasm-in-js-inlining-reducer-inl.h b/src/compiler/turboshaft/wasm-in-js-inlining-reducer-inl.h
+index 789b271ea42..a237b037ad6 100644
+--- a/src/compiler/turboshaft/wasm-in-js-inlining-reducer-inl.h
++++ b/src/compiler/turboshaft/wasm-in-js-inlining-reducer-inl.h
+@@ -1044,7 +1044,9 @@ class WasmInJsInliningInterface {
+   BAILOUT_WASM_OP(StringHash)
+ 
+   // Misc. proposals:
+-  BAILOUT_WASM_OP(TraceInstruction)
++  void TraceInstruction(FullDecoder* decoder, uint32_t markid) {
++    __ TraceInstruction(markid);
++  }
+   BAILOUT_WASM_OP(WideOp2)
+   BAILOUT_WASM_OP(WideOp4)
+ 
+diff --git a/src/wasm/turboshaft-graph-interface.cc b/src/wasm/turboshaft-graph-interface.cc
+index 2b395f2c082..c57ac6dea32 100644
+--- a/src/wasm/turboshaft-graph-interface.cc
++++ b/src/wasm/turboshaft-graph-interface.cc
+@@ -999,7 +999,7 @@ class TurboshaftGraphBuildingInterface
+   }
+ 
+   void TraceInstruction(FullDecoder* decoder, uint32_t markid) {
+-    // TODO(14108): Implement.
++    __ TraceInstruction(markid);
+   }
+ 
+   void I32Const(FullDecoder* decoder, Value* result, int32_t value) {
+-- 
+2.56.0.windows.2
+

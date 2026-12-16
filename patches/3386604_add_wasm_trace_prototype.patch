@@ -1,0 +1,820 @@
+﻿From 5f0e6a10f3fb7107e2087c48485a5ca3bc910404 Mon Sep 17 00:00:00 2001
+From: Jacob Abraham <jacob.abraham@intel.com>
+Date: Wed, 13 Jul 2022 08:09:50 -0700
+Subject: [PATCH] Add prototype of Wasm Trace proposal
+
+Implements an initial prototype of the Wasm Trace proposal. A custom
+section containing offsets to functions is decoded into trace
+instructions that are inserted into the function. In Liftoff, these
+are directly inserted. In TurboFan, these are added as StackEffect's,
+this is a work in progress.
+
+Traces will only be decoded and added when a flag is given to V8,
+currently "--experimental-wasm-instruction-tracing". If a trace is ever
+not valid or an error occurs, it is safe to just throw them away.
+
+Code Metadata Tool Convention:
+https://github.com/WebAssembly/tool-conventions/blob/main/CodeMetadata.md
+
+Design Doc:
+https://docs.google.com/document/d/1739a_LXbavBnek7pa0uqhHOCz8IJ56mn2C2Yvbssvkg/edit?usp=sharing
+
+Wasm Trace Proposal:
+https://github.com/WebAssembly/instrument-tracing
+
+Bug: chromium:1090122, chromium:1252113
+Change-Id: Id4690d8deca482ff0e863761668ffabca159bd29
+Reviewed-on: https://chromium-review.googlesource.com/c/v8/v8/+/3386604
+Commit-Queue: Clemens Backes <clemensb@chromium.org>
+Reviewed-by: Tobias Tebbi <tebbi@chromium.org>
+Reviewed-by: Clemens Backes <clemensb@chromium.org>
+Cr-Commit-Position: refs/heads/main@{#81699}
+---
+
+diff --git a/src/codegen/arm64/assembler-arm64.h b/src/codegen/arm64/assembler-arm64.h
+index f12e1ef..51f6fa7 100644
+--- a/src/codegen/arm64/assembler-arm64.h
++++ b/src/codegen/arm64/assembler-arm64.h
+@@ -209,6 +209,7 @@
+   // Insert the smallest number of zero bytes possible to align the pc offset
+   // to a mulitple of m. m must be a power of 2 (>= 2).
+   void DataAlign(int m);
++
+   // Aligns code to something that's optimal for a jump target for the platform.
+   void CodeTargetAlign();
+   void LoopHeaderAlign() { CodeTargetAlign(); }
+diff --git a/src/codegen/x64/assembler-x64.cc b/src/codegen/x64/assembler-x64.cc
+index da4b8a2..952926b 100644
+--- a/src/codegen/x64/assembler-x64.cc
++++ b/src/codegen/x64/assembler-x64.cc
+@@ -22,6 +22,7 @@
+ #include "src/codegen/macro-assembler.h"
+ #include "src/codegen/string-constants.h"
+ #include "src/deoptimizer/deoptimizer.h"
++#include "src/flags/flags.h"
+ #include "src/init/v8.h"
+ 
+ namespace v8 {
+@@ -2022,6 +2023,42 @@
+   } while (n);
+ }
+ 
++void Assembler::emit_trace_instruction(Immediate markid) {
++  EnsureSpace ensure_space(this);
++  if (FLAG_wasm_trace_native != nullptr &&
++      !strcmp(FLAG_wasm_trace_native, "cpuid")) {
++    // This is the optionally selected cpuid sequence which computes a magic
++    // number based upon the markid. The low 16 bits of the magic number are
++    // 0x4711 and the high 16 bits are the low 16 bits of the markid. This
++    // magic number gets moved into the eax register.
++    uint32_t magic_num = 0x4711 | (static_cast<uint32_t>(markid.value_) << 16);
++
++    pushq(rax);
++    pushq(rbx);
++    pushq(rcx);
++    pushq(rdx);
++    movl(rax, Immediate(magic_num));
++    cpuid();
++    popq(rdx);
++    popq(rcx);
++    popq(rbx);
++    popq(rax);
++  } else {
++    // This is the default triple-nop sequence, an sscmark. The markid is moved
++    // into the ebx register and then the triple-nop sequence is executed. The
++    // three nops are prefixed by prefix.64 and prefix.67. The entire sequence
++    // becomes "prefix.64 prefix.67 nop nop nop".
++    pushq(rbx);
++    movl(rbx, markid);
++    emit(0x64);
++    emit(0x67);
++    nop();
++    nop();
++    nop();
++    popq(rbx);
++  }
++}
++
+ void Assembler::popq(Register dst) {
+   EnsureSpace ensure_space(this);
+   emit_optional_rex_32(dst);
+diff --git a/src/codegen/x64/assembler-x64.h b/src/codegen/x64/assembler-x64.h
+index 7a09d84..de834e3 100644
+--- a/src/codegen/x64/assembler-x64.h
++++ b/src/codegen/x64/assembler-x64.h
+@@ -539,6 +539,9 @@
+   // to a mulitple of m. m must be a power of 2 (>= 2).
+   void DataAlign(int m);
+   void Nop(int bytes = 1);
++
++  void emit_trace_instruction(Immediate markid);
++
+   // Aligns code to something that's optimal for a jump target for the platform.
+   void CodeTargetAlign();
+   void LoopHeaderAlign();
+diff --git a/src/compiler/backend/arm64/instruction-selector-arm64.cc b/src/compiler/backend/arm64/instruction-selector-arm64.cc
+index eb954ed..7100ba2 100644
+--- a/src/compiler/backend/arm64/instruction-selector-arm64.cc
++++ b/src/compiler/backend/arm64/instruction-selector-arm64.cc
+@@ -570,6 +570,8 @@
+ 
+ }  // namespace
+ 
++void InstructionSelector::VisitTraceInstruction(Node* node) {}
++
+ void InstructionSelector::VisitStackSlot(Node* node) {
+   StackSlotRepresentation rep = StackSlotRepresentationOf(node->op());
+   int slot = frame_->AllocateSpillSlot(rep.size(), rep.alignment());
+diff --git a/src/compiler/backend/instruction-selector.cc b/src/compiler/backend/instruction-selector.cc
+index 466c91b..91eaba1 100644
+--- a/src/compiler/backend/instruction-selector.cc
++++ b/src/compiler/backend/instruction-selector.cc
+@@ -1367,6 +1367,12 @@
+   tick_counter_->TickAndMaybeEnterSafepoint();
+   DCHECK_NOT_NULL(schedule()->block(node));  // should only use scheduled nodes.
+   switch (node->opcode()) {
++    case IrOpcode::kTraceInstruction:
++#if V8_TARGET_ARCH_X64
++      return VisitTraceInstruction(node);
++#else
++      return;
++#endif
+     case IrOpcode::kStart:
+     case IrOpcode::kLoop:
+     case IrOpcode::kEnd:
+diff --git a/src/compiler/backend/x64/code-generator-x64.cc b/src/compiler/backend/x64/code-generator-x64.cc
+index a1e0773..4a1ad5f 100644
+--- a/src/compiler/backend/x64/code-generator-x64.cc
++++ b/src/compiler/backend/x64/code-generator-x64.cc
+@@ -1210,6 +1210,10 @@
+     __ xorl(reg, reg);
+   }
+   switch (arch_opcode) {
++    case kX64TraceInstruction: {
++      __ emit_trace_instruction(i.InputImmediate(0));
++      break;
++    }
+     case kArchCallCodeObject: {
+       if (HasImmediateInput(instr, 0)) {
+         Handle<CodeT> code = i.InputCode(0);
+diff --git a/src/compiler/backend/x64/instruction-codes-x64.h b/src/compiler/backend/x64/instruction-codes-x64.h
+index 93ee9d6..434c4a7 100644
+--- a/src/compiler/backend/x64/instruction-codes-x64.h
++++ b/src/compiler/backend/x64/instruction-codes-x64.h
+@@ -405,7 +405,8 @@
+   V(X64I32x4AllTrue)                                 \
+   V(X64I16x8AllTrue)                                 \
+   V(X64I8x16AllTrue)                                 \
+-  V(X64Pblendvb)
++  V(X64Pblendvb)                                     \
++  V(X64TraceInstruction)
+ 
+ // Addressing modes represent the "shape" of inputs to an instruction.
+ // Many instructions support multiple addressing modes. Addressing modes
+diff --git a/src/compiler/backend/x64/instruction-scheduler-x64.cc b/src/compiler/backend/x64/instruction-scheduler-x64.cc
+index 3be5727..f520d7f 100644
+--- a/src/compiler/backend/x64/instruction-scheduler-x64.cc
++++ b/src/compiler/backend/x64/instruction-scheduler-x64.cc
+@@ -13,6 +13,8 @@
+ int InstructionScheduler::GetTargetInstructionFlags(
+     const Instruction* instr) const {
+   switch (instr->arch_opcode()) {
++    case kX64TraceInstruction:
++      return kHasSideEffect;
+     case kX64Add:
+     case kX64Add32:
+     case kX64And:
+diff --git a/src/compiler/backend/x64/instruction-selector-x64.cc b/src/compiler/backend/x64/instruction-selector-x64.cc
+index 6d08a72..3513878 100644
+--- a/src/compiler/backend/x64/instruction-selector-x64.cc
++++ b/src/compiler/backend/x64/instruction-selector-x64.cc
+@@ -375,6 +375,12 @@
+ 
+ }  // namespace
+ 
++void InstructionSelector::VisitTraceInstruction(Node* node) {
++  X64OperandGenerator g(this);
++  uint32_t markid = OpParameter<uint32_t>(node->op());
++  Emit(kX64TraceInstruction, g.Use(node), g.UseImmediate(markid));
++}
++
+ void InstructionSelector::VisitStackSlot(Node* node) {
+   StackSlotRepresentation rep = StackSlotRepresentationOf(node->op());
+   int slot = frame_->AllocateSpillSlot(rep.size(), rep.alignment());
+diff --git a/src/compiler/machine-operator.cc b/src/compiler/machine-operator.cc
+index e454928..f869c81 100644
+--- a/src/compiler/machine-operator.cc
++++ b/src/compiler/machine-operator.cc
+@@ -1494,6 +1494,12 @@
+ OVERFLOW_OP_LIST(OVERFLOW_OP)
+ #undef OVERFLOW_OP
+ 
++const Operator* MachineOperatorBuilder::TraceInstruction(uint32_t markid) {
++  return zone_->New<Operator1<uint32_t>>(
++      IrOpcode::kTraceInstruction, Operator::kNoDeopt | Operator::kNoThrow,
++      "TraceInstruction", 0, 1, 1, 0, 1, 0, markid);
++}
++
+ const Operator* MachineOperatorBuilder::Load(LoadRepresentation rep) {
+   DCHECK(!rep.IsMapWord());
+ #define LOAD(Type)                  \
+diff --git a/src/compiler/machine-operator.h b/src/compiler/machine-operator.h
+index 4434ffb..2c16f09 100644
+--- a/src/compiler/machine-operator.h
++++ b/src/compiler/machine-operator.h
+@@ -959,6 +959,8 @@
+   const Operator* I16x8DotI8x16I7x16S();
+   const Operator* I32x4DotI8x16I7x16AddS();
+ 
++  const Operator* TraceInstruction(uint32_t markid);
++
+   // load [base + index]
+   const Operator* Load(LoadRepresentation rep);
+   const Operator* LoadImmutable(LoadRepresentation rep);
+diff --git a/src/compiler/memory-optimizer.cc b/src/compiler/memory-optimizer.cc
+index b3d1f2d..08f3d42 100644
+--- a/src/compiler/memory-optimizer.cc
++++ b/src/compiler/memory-optimizer.cc
+@@ -51,6 +51,7 @@
+     case IrOpcode::kStoreField:
+     case IrOpcode::kStoreLane:
+     case IrOpcode::kStoreToObject:
++    case IrOpcode::kTraceInstruction:
+     case IrOpcode::kInitializeImmutableInObject:
+     case IrOpcode::kTrapIf:
+     case IrOpcode::kTrapUnless:
+diff --git a/src/compiler/opcodes.h b/src/compiler/opcodes.h
+index f07b056..2d3b89a 100644
+--- a/src/compiler/opcodes.h
++++ b/src/compiler/opcodes.h
+@@ -779,7 +779,8 @@
+   V(SignExtendWord8ToInt64)              \
+   V(SignExtendWord16ToInt64)             \
+   V(SignExtendWord32ToInt64)             \
+-  V(StackPointerGreaterThan)
++  V(StackPointerGreaterThan)             \
++  V(TraceInstruction)
+ 
+ #define MACHINE_SIMD_OP_LIST(V)  \
+   V(F64x2Splat)                  \
+diff --git a/src/compiler/simplified-lowering-verifier.cc b/src/compiler/simplified-lowering-verifier.cc
+index 9ffa6b3..5a376ee 100644
+--- a/src/compiler/simplified-lowering-verifier.cc
++++ b/src/compiler/simplified-lowering-verifier.cc
+@@ -351,6 +351,7 @@
+       CASE(TailCall)
+       CASE(Terminate)
+       CASE(Throw)
++      CASE(TraceInstruction)
+       // Constant operators
+       CASE(TaggedIndexConstant)
+       CASE(Float32Constant)
+diff --git a/src/compiler/verifier.cc b/src/compiler/verifier.cc
+index 6086e1e..1a5a4d4 100644
+--- a/src/compiler/verifier.cc
++++ b/src/compiler/verifier.cc
+@@ -1885,6 +1885,7 @@
+     case IrOpcode::kSignExtendWord32ToInt64:
+     case IrOpcode::kStaticAssert:
+     case IrOpcode::kStackPointerGreaterThan:
++    case IrOpcode::kTraceInstruction:
+ 
+ #define SIMD_MACHINE_OP_CASE(Name) case IrOpcode::k##Name:
+       MACHINE_SIMD_OP_LIST(SIMD_MACHINE_OP_CASE)
+diff --git a/src/compiler/wasm-compiler.cc b/src/compiler/wasm-compiler.cc
+index a372106..bd4fac6 100644
+--- a/src/compiler/wasm-compiler.cc
++++ b/src/compiler/wasm-compiler.cc
+@@ -327,6 +327,12 @@
+   }
+ }
+ 
++Node* WasmGraphBuilder::TraceInstruction(uint32_t mark_id) {
++  const Operator* op = mcgraph()->machine()->TraceInstruction(mark_id);
++  Node* node = SetEffect(graph()->NewNode(op, effect(), control()));
++  return node;
++}
++
+ Node* WasmGraphBuilder::Int32Constant(int32_t value) {
+   return mcgraph()->Int32Constant(value);
+ }
+diff --git a/src/compiler/wasm-compiler.h b/src/compiler/wasm-compiler.h
+index 6ef30e2..4fd2de5 100644
+--- a/src/compiler/wasm-compiler.h
++++ b/src/compiler/wasm-compiler.h
+@@ -271,6 +271,7 @@
+   Node* RefNull();
+   Node* RefFunc(uint32_t function_index);
+   Node* RefAsNonNull(Node* arg, wasm::WasmCodePosition position);
++  Node* TraceInstruction(uint32_t mark_id);
+   Node* Int32Constant(int32_t value);
+   Node* Int64Constant(int64_t value);
+   Node* Float32Constant(float value);
+diff --git a/src/diagnostics/x64/disasm-x64.cc b/src/diagnostics/x64/disasm-x64.cc
+index f4020d9..2a79948 100644
+--- a/src/diagnostics/x64/disasm-x64.cc
++++ b/src/diagnostics/x64/disasm-x64.cc
+@@ -132,6 +132,7 @@
+ 
+ enum Prefixes {
+   ESCAPE_PREFIX = 0x0F,
++  SEGMENT_FS_OVERRIDE_PREFIX = 0x64,
+   OPERAND_SIZE_OVERRIDE_PREFIX = 0x66,
+   ADDRESS_SIZE_OVERRIDE_PREFIX = 0x67,
+   VEX3_PREFIX = 0xC4,
+@@ -298,6 +299,8 @@
+         rex_(0),
+         operand_size_(0),
+         group_1_prefix_(0),
++        segment_prefix_(0),
++        address_size_prefix_(0),
+         vex_byte0_(0),
+         vex_byte1_(0),
+         vex_byte2_(0),
+@@ -326,7 +329,9 @@
+   byte rex_;
+   byte operand_size_;    // 0x66 or (if no group 3 prefix is present) 0x0.
+   byte group_1_prefix_;  // 0xF2, 0xF3, or (if no group 1 prefix is present) 0.
+-  byte vex_byte0_;       // 0xC4 or 0xC5
++  byte segment_prefix_;  // 0x64 or (if no group 2 prefix is present) 0.
++  byte address_size_prefix_;  // 0x67 or (if no group 4 prefix is present) 0.
++  byte vex_byte0_;            // 0xC4 or 0xC5
+   byte vex_byte1_;
+   byte vex_byte2_;  // only for 3 bytes vex prefix
+   // Byte size operand override.
+@@ -2354,6 +2359,10 @@
+       setRex(0x40 | (~(vex_byte1_ >> 5) & 4));
+       data += 2;
+       break;  // Vex is the last prefix.
++    } else if (current == SEGMENT_FS_OVERRIDE_PREFIX) {
++      segment_prefix_ = current;
++    } else if (current == ADDRESS_SIZE_OVERRIDE_PREFIX) {
++      address_size_prefix_ = current;
+     } else {  // Not a prefix - an opcode.
+       break;
+     }
+@@ -2364,6 +2373,12 @@
+   if (vex_byte0_ != 0) {
+     processed = true;
+     data += AVXInstruction(data);
++  } else if (segment_prefix_ != 0 && address_size_prefix_ != 0) {
++    if (*data == 0x90 && *(data + 1) == 0x90 && *(data + 2) == 0x90) {
++      AppendToBuffer("sscmark");
++      processed = true;
++      data += 3;
++    }
+   } else {
+     const InstructionDesc& idesc = instruction_table_->Get(current);
+     byte_size_operand_ = idesc.byte_size_operation;
+diff --git a/src/flags/flag-definitions.h b/src/flags/flag-definitions.h
+index ca2160c..035e4f2 100644
+--- a/src/flags/flag-definitions.h
++++ b/src/flags/flag-definitions.h
+@@ -550,6 +550,13 @@
+ DEFINE_WEAK_VALUE_IMPLICATION(max_opt < 1, sparkplug, false)
+ #endif  // ENABLE_SPARKPLUG
+         //
++
++// Flag to select wasm trace mark type
++DEFINE_STRING(
++    wasm_trace_native, nullptr,
++    "Select which native code sequence to use for wasm trace instruction: "
++    "default or cpuid")
++
+ // Flags for jitless
+ DEFINE_BOOL(jitless, V8_LITE_BOOL,
+             "Disable runtime allocation of executable memory.")
+diff --git a/src/wasm/baseline/liftoff-assembler.h b/src/wasm/baseline/liftoff-assembler.h
+index 623ea77..c28bd88 100644
+--- a/src/wasm/baseline/liftoff-assembler.h
++++ b/src/wasm/baseline/liftoff-assembler.h
+@@ -858,6 +858,8 @@
+   inline void FillI64Half(Register, int offset, RegPairHalf);
+   inline void FillStackSlotsWithZero(int start, int size);
+ 
++  inline void emit_trace_instruction(uint32_t markid);
++
+   // i32 binops.
+   inline void emit_i32_add(Register dst, Register lhs, Register rhs);
+   inline void emit_i32_addi(Register dst, Register lhs, int32_t imm);
+diff --git a/src/wasm/baseline/liftoff-compiler.cc b/src/wasm/baseline/liftoff-compiler.cc
+index 726fa6d..913a9c1 100644
+--- a/src/wasm/baseline/liftoff-compiler.cc
++++ b/src/wasm/baseline/liftoff-compiler.cc
+@@ -2182,6 +2182,12 @@
+ #undef CASE_CCALL_BINOP
+   }
+ 
++  void TraceInstruction(FullDecoder* decoder, uint32_t markid) {
++#if V8_TARGET_ARCH_X64
++    __ emit_trace_instruction(markid);
++#endif
++  }
++
+   void I32Const(FullDecoder* decoder, Value* result, int32_t value) {
+     __ PushConstant(kI32, value);
+   }
+diff --git a/src/wasm/baseline/x64/liftoff-assembler-x64.h b/src/wasm/baseline/x64/liftoff-assembler-x64.h
+index 628a15a..6413216 100644
+--- a/src/wasm/baseline/x64/liftoff-assembler-x64.h
++++ b/src/wasm/baseline/x64/liftoff-assembler-x64.h
+@@ -11,6 +11,7 @@
+ #include "src/codegen/cpu-features.h"
+ #include "src/codegen/machine-type.h"
+ #include "src/codegen/x64/register-x64.h"
++#include "src/flags/flags.h"
+ #include "src/heap/memory-chunk.h"
+ #include "src/wasm/baseline/liftoff-assembler.h"
+ #include "src/wasm/simd-shuffle.h"
+@@ -1008,6 +1009,10 @@
+   }
+ }
+ 
++void LiftoffAssembler::emit_trace_instruction(uint32_t markid) {
++  Assembler::emit_trace_instruction(Immediate(markid));
++}
++
+ void LiftoffAssembler::emit_i32_add(Register dst, Register lhs, Register rhs) {
+   if (lhs != dst) {
+     leal(dst, Operand(lhs, rhs, times_1, 0));
+diff --git a/src/wasm/function-body-decoder-impl.h b/src/wasm/function-body-decoder-impl.h
+index 81d5d75..fc7a0f8 100644
+--- a/src/wasm/function-body-decoder-impl.h
++++ b/src/wasm/function-body-decoder-impl.h
+@@ -990,6 +990,7 @@
+   INTERFACE_NON_CONSTANT_FUNCTIONS(F)
+ 
+ #define INTERFACE_META_FUNCTIONS(F)    \
++  F(TraceInstruction, uint32_t value)  \
+   F(StartFunction)                     \
+   F(StartFunctionBody, Control* block) \
+   F(FinishFunction)                    \
+@@ -1208,6 +1209,10 @@
+   F(StringViewIterSlice, const Value& view, const Value& codepoints,           \
+     Value* result)
+ 
++// This is a global constant invalid instruction trace, to be pointed at by
++// the current instruction trace pointer in the default case
++const std::pair<uint32_t, uint32_t> invalid_instruction_trace = {0, 0};
++
+ // Generic Wasm bytecode decoder with utilities for decoding immediates,
+ // lengths, etc.
+ template <Decoder::ValidateFlag validate, DecodingMode decoding_mode>
+@@ -1223,7 +1228,22 @@
+         module_(module),
+         enabled_(enabled),
+         detected_(detected),
+-        sig_(sig) {}
++        sig_(sig) {
++    current_inst_trace_ = &invalid_instruction_trace;
++    if (V8_UNLIKELY(module_ && !module_->inst_traces.empty())) {
++      auto last_trace = module_->inst_traces.end() - 1;
++      auto first_inst_trace =
++          std::lower_bound(module_->inst_traces.begin(), last_trace,
++                           std::make_pair(buffer_offset, 0),
++                           [](const std::pair<uint32_t, uint32_t>& a,
++                              const std::pair<uint32_t, uint32_t>& b) {
++                             return a.first < b.first;
++                           });
++      if (V8_UNLIKELY(first_inst_trace != last_trace)) {
++        current_inst_trace_ = &*first_inst_trace;
++      }
++    }
++  }
+ 
+   Zone* zone() const { return local_types_.get_allocator().zone(); }
+ 
+@@ -2497,6 +2517,7 @@
+   const WasmFeatures enabled_;
+   WasmFeatures* detected_;
+   const FunctionSig* sig_;
++  const std::pair<uint32_t, uint32_t>* current_inst_trace_;
+ };
+ 
+ // Only call this in contexts where {current_code_reachable_and_ok_} is known to
+@@ -2699,30 +2720,59 @@
+       CALL_INTERFACE_IF_OK_AND_REACHABLE(StartFunctionBody, c);
+     }
+ 
+-    // Decode the function body.
+-    while (this->pc_ < this->end_) {
+-      // Most operations only grow the stack by at least one element (unary and
+-      // binary operations, local.get, constants, ...). Thus check that there is
+-      // enough space for those operations centrally, and avoid any bounds
+-      // checks in those operations.
+-      EnsureStackSpace(1);
+-      uint8_t first_byte = *this->pc_;
+-      WasmOpcode opcode = static_cast<WasmOpcode>(first_byte);
+-      CALL_INTERFACE_IF_OK_AND_REACHABLE(NextInstruction, opcode);
+-      int len;
+-      // Allowing two of the most common decoding functions to get inlined
+-      // appears to be the sweet spot.
+-      // Handling _all_ opcodes via a giant switch-statement has been tried
+-      // and found to be slower than calling through the handler table.
+-      if (opcode == kExprLocalGet) {
+-        len = WasmFullDecoder::DecodeLocalGet(this, opcode);
+-      } else if (opcode == kExprI32Const) {
+-        len = WasmFullDecoder::DecodeI32Const(this, opcode);
+-      } else {
+-        OpcodeHandler handler = GetOpcodeHandler(first_byte);
+-        len = (*handler)(this, opcode);
++    if (V8_LIKELY(this->current_inst_trace_->first == 0)) {
++      // Decode the function body.
++      while (this->pc_ < this->end_) {
++        // Most operations only grow the stack by at least one element (unary
++        // and binary operations, local.get, constants, ...). Thus check that
++        // there is enough space for those operations centrally, and avoid any
++        // bounds checks in those operations.
++        EnsureStackSpace(1);
++        uint8_t first_byte = *this->pc_;
++        WasmOpcode opcode = static_cast<WasmOpcode>(first_byte);
++        CALL_INTERFACE_IF_OK_AND_REACHABLE(NextInstruction, opcode);
++        int len;
++        // Allowing two of the most common decoding functions to get inlined
++        // appears to be the sweet spot.
++        // Handling _all_ opcodes via a giant switch-statement has been tried
++        // and found to be slower than calling through the handler table.
++        if (opcode == kExprLocalGet) {
++          len = WasmFullDecoder::DecodeLocalGet(this, opcode);
++        } else if (opcode == kExprI32Const) {
++          len = WasmFullDecoder::DecodeI32Const(this, opcode);
++        } else {
++          OpcodeHandler handler = GetOpcodeHandler(first_byte);
++          len = (*handler)(this, opcode);
++        }
++        this->pc_ += len;
+       }
+-      this->pc_ += len;
++
++    } else {
++      // Decode the function body.
++      while (this->pc_ < this->end_) {
++        DCHECK(this->current_inst_trace_->first == 0 ||
++               this->current_inst_trace_->first >= this->pc_offset());
++        if (V8_UNLIKELY(this->current_inst_trace_->first ==
++                        this->pc_offset())) {
++          TRACE("Emit trace at 0x%x with ID[0x%x]\n", this->pc_offset(),
++                this->current_inst_trace_->second);
++          CALL_INTERFACE_IF_OK_AND_REACHABLE(TraceInstruction,
++                                             this->current_inst_trace_->second);
++          this->current_inst_trace_++;
++        }
++
++        // Most operations only grow the stack by at least one element (unary
++        // and binary operations, local.get, constants, ...). Thus check that
++        // there is enough space for those operations centrally, and avoid any
++        // bounds checks in those operations.
++        EnsureStackSpace(1);
++        uint8_t first_byte = *this->pc_;
++        WasmOpcode opcode = static_cast<WasmOpcode>(first_byte);
++        CALL_INTERFACE_IF_OK_AND_REACHABLE(NextInstruction, opcode);
++        OpcodeHandler handler = GetOpcodeHandler(first_byte);
++        int len = (*handler)(this, opcode);
++        this->pc_ += len;
++      }
+     }
+ 
+     if (!VALIDATE(this->pc_ == this->end_)) {
+diff --git a/src/wasm/graph-builder-interface.cc b/src/wasm/graph-builder-interface.cc
+index 3521d64..4bebeb81 100644
+--- a/src/wasm/graph-builder-interface.cc
++++ b/src/wasm/graph-builder-interface.cc
+@@ -386,6 +386,10 @@
+     if (result) SetAndTypeNode(result, node);
+   }
+ 
++  void TraceInstruction(FullDecoder* decoder, uint32_t markid) {
++    builder_->TraceInstruction(markid);
++  }
++
+   void I32Const(FullDecoder* decoder, Value* result, int32_t value) {
+     SetAndTypeNode(result, builder_->Int32Constant(value));
+   }
+diff --git a/src/wasm/module-decoder-impl.h b/src/wasm/module-decoder-impl.h
+index 8c3a82e..8ed2d5e 100644
+--- a/src/wasm/module-decoder-impl.h
++++ b/src/wasm/module-decoder-impl.h
+@@ -44,6 +44,7 @@
+ 
+ constexpr char kNameString[] = "name";
+ constexpr char kSourceMappingURLString[] = "sourceMappingURL";
++constexpr char kInstTraceString[] = "metadata.code.trace_inst";
+ constexpr char kCompilationHintsString[] = "compilationHints";
+ constexpr char kBranchHintsString[] = "metadata.code.branch_hint";
+ constexpr char kDebugInfoString[] = ".debug_info";
+@@ -123,6 +124,7 @@
+       {base::StaticCharVector(kNameString), kNameSectionCode},
+       {base::StaticCharVector(kSourceMappingURLString),
+        kSourceMappingURLSectionCode},
++      {base::StaticCharVector(kInstTraceString), kInstTraceSectionCode},
+       {base::StaticCharVector(kCompilationHintsString),
+        kCompilationHintsSectionCode},
+       {base::StaticCharVector(kBranchHintsString), kBranchHintsSectionCode},
+@@ -398,6 +400,13 @@
+         // TODO(12868): If there's a tag section, assert that we're after the
+         // tag section.
+         return check_order(kMemorySectionCode, kGlobalSectionCode);
++      case kInstTraceSectionCode:
++        // Custom section following code.metadata tool convention containing
++        // offsets specifying where trace marks should be emitted.
++        // Be lenient with placement of instruction trace section. All except
++        // first occurrence after function section and before code section are
++        // ignored.
++        return true;
+       default:
+         return true;
+     }
+@@ -465,6 +474,15 @@
+       case kExternalDebugInfoSectionCode:
+         DecodeExternalDebugInfoSection();
+         break;
++      case kInstTraceSectionCode:
++        if (enabled_features_.has_instruction_tracing()) {
++          DecodeInstTraceSection();
++        } else {
++          // Ignore this section when feature is disabled. It is an optional
++          // custom section anyways.
++          consume_bytes(static_cast<uint32_t>(end_ - start_), nullptr);
++        }
++        break;
+       case kCompilationHintsSectionCode:
+         if (enabled_features_.has_compilation_hints()) {
+           DecodeCompilationHintsSection();
+@@ -1102,6 +1120,10 @@
+     uint32_t code_section_start = pc_offset();
+     uint32_t functions_count = consume_u32v("functions count");
+     CheckFunctionsCount(functions_count, code_section_start);
++
++    auto inst_traces_it = this->inst_traces_.begin();
++    std::vector<std::pair<uint32_t, uint32_t>> inst_traces;
++
+     for (uint32_t i = 0; ok() && i < functions_count; ++i) {
+       const byte* pos = pc();
+       uint32_t size = consume_u32v("body size");
+@@ -1114,6 +1136,26 @@
+       consume_bytes(size, "function body");
+       if (failed()) break;
+       DecodeFunctionBody(i, size, offset, verify_functions);
++
++      // Now that the function has been decoded, we can compute module offsets.
++      for (; inst_traces_it != this->inst_traces_.end() &&
++             std::get<0>(*inst_traces_it) == i;
++           ++inst_traces_it) {
++        uint32_t trace_offset = offset + std::get<1>(*inst_traces_it);
++        uint32_t mark_id = std::get<2>(*inst_traces_it);
++        std::pair<uint32_t, uint32_t> trace_mark = {trace_offset, mark_id};
++        inst_traces.push_back(trace_mark);
++      }
++    }
++    // If we have actually decoded traces and they were all decoded without
++    // error, then we can move them to the module. If any errors are found, it
++    // is safe to throw away all traces.
++    if (V8_UNLIKELY(!inst_traces.empty() &&
++                    inst_traces_it == this->inst_traces_.end())) {
++      // This adds an invalid entry at the end of the traces. An invalid entry
++      // is defined as having an module offset of 0 and a markid of 0.
++      inst_traces.push_back({0, 0});
++      this->module_->inst_traces = std::move(inst_traces);
+     }
+     DCHECK_GE(pc_offset(), code_section_start);
+     module_->code = {code_section_start, pc_offset() - code_section_start};
+@@ -1265,6 +1307,71 @@
+     consume_bytes(static_cast<uint32_t>(end_ - start_), nullptr);
+   }
+ 
++  void DecodeInstTraceSection() {
++    TRACE("DecodeInstTrace module+%d\n", static_cast<int>(pc_ - start_));
++    if (!has_seen_unordered_section(kInstTraceSectionCode)) {
++      set_seen_unordered_section(kInstTraceSectionCode);
++
++      // Use an inner decoder so that errors don't fail the outer decoder.
++      Decoder inner(start_, pc_, end_, buffer_offset_);
++
++      std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> inst_traces;
++
++      uint32_t func_count = inner.consume_u32v("number of functions");
++      // Keep track of the previous function index to validate the ordering.
++      int64_t last_func_idx = -1;
++      for (uint32_t i = 0; i < func_count; i++) {
++        uint32_t func_idx = inner.consume_u32v("function index");
++        if (int64_t(func_idx) <= last_func_idx) {
++          inner.errorf("Invalid function index: %d", func_idx);
++          break;
++        }
++        last_func_idx = func_idx;
++
++        uint32_t num_traces = inner.consume_u32v("number of trace marks");
++        TRACE("DecodeInstTrace[%d] module+%d\n", func_idx,
++              static_cast<int>(inner.pc() - inner.start()));
++        // Keep track of the previous offset to validate the ordering.
++        int64_t last_func_off = -1;
++        for (uint32_t j = 0; j < num_traces; ++j) {
++          uint32_t func_off = inner.consume_u32v("function offset");
++
++          uint32_t mark_size = inner.consume_u32v("mark size");
++          uint32_t trace_mark_id = 0;
++          // Build the mark id from the individual bytes.
++          for (uint32_t k = 0; k < mark_size; k++) {
++            trace_mark_id |= inner.consume_u8("trace mark id") << k * 8;
++          }
++          if (int64_t(func_off) <= last_func_off) {
++            inner.errorf("Invalid branch offset: %d", func_off);
++            break;
++          }
++          last_func_off = func_off;
++          TRACE("DecodeInstTrace[%d][%d] module+%d\n", func_idx, func_off,
++                static_cast<int>(inner.pc() - inner.start()));
++          // Store the function index, function offset, and mark id into a
++          // temporary 3-tuple. This will later be translated to a module
++          // offset and  mark id.
++          std::tuple<uint32_t, uint32_t, uint32_t> mark_tuple = {
++              func_idx, func_off, trace_mark_id};
++          inst_traces.push_back(mark_tuple);
++        }
++      }
++      // Extra unexpected bytes are an error.
++      if (inner.more()) {
++        inner.errorf("Unexpected extra bytes: %d\n",
++                     static_cast<int>(inner.pc() - inner.start()));
++      }
++      // If everything went well, accept the traces for the module.
++      if (inner.ok()) {
++        this->inst_traces_ = std::move(inst_traces);
++      }
++    }
++
++    // Skip the whole instruction trace section in the outer decoder.
++    consume_bytes(static_cast<uint32_t>(end_ - start_), nullptr);
++  }
++
+   void DecodeCompilationHintsSection() {
+     TRACE("DecodeCompilationHints module+%d\n", static_cast<int>(pc_ - start_));
+ 
+@@ -1621,6 +1728,12 @@
+   AccountingAllocator allocator_;
+   Zone init_expr_zone_{&allocator_, "constant expr. zone"};
+ 
++  // Instruction traces are decoded in DecodeInstTraceSection as a 3-tuple
++  // of the function index, function offset, and mark_id. In DecodeCodeSection,
++  // after the functions have been decoded this is translated to pairs of module
++  // offsets and mark ids.
++  std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> inst_traces_;
++
+   bool has_seen_unordered_section(SectionCode section_code) {
+     return seen_unordered_sections_ & (1 << section_code);
+   }
+diff --git a/src/wasm/module-decoder.cc b/src/wasm/module-decoder.cc
+index e01b02c..c4d8081 100644
+--- a/src/wasm/module-decoder.cc
++++ b/src/wasm/module-decoder.cc
+@@ -58,6 +58,8 @@
+       return kDebugInfoString;
+     case kExternalDebugInfoSectionCode:
+       return kExternalDebugInfoString;
++    case kInstTraceSectionCode:
++      return kInstTraceString;
+     case kCompilationHintsSectionCode:
+       return kCompilationHintsString;
+     case kBranchHintsSectionCode:
+diff --git a/src/wasm/wasm-constants.h b/src/wasm/wasm-constants.h
+index f18e0ff..e5b0513 100644
+--- a/src/wasm/wasm-constants.h
++++ b/src/wasm/wasm-constants.h
+@@ -117,6 +117,7 @@
+   kSourceMappingURLSectionCode,   // Source Map URL section
+   kDebugInfoSectionCode,          // DWARF section .debug_info
+   kExternalDebugInfoSectionCode,  // Section encoding the external symbol path
++  kInstTraceSectionCode,          // Instruction trace section
+   kCompilationHintsSectionCode,   // Compilation hints section
+   kBranchHintsSectionCode,        // Branch hints section
+ 
+diff --git a/src/wasm/wasm-feature-flags.h b/src/wasm/wasm-feature-flags.h
+index cbe1480..f81e4eb 100644
+--- a/src/wasm/wasm-feature-flags.h
++++ b/src/wasm/wasm-feature-flags.h
+@@ -18,6 +18,11 @@
+   /* V8 side owner: clemensb */                                                \
+   V(compilation_hints, "compilation hints section", false)                     \
+                                                                                \
++  /* Instruction Tracing tool convention (early prototype, might change) */    \
++  /* Tool convention: https://github.com/WebAssembly/tool-conventions */       \
++  /* V8 side owner: jabraham */                                                \
++  V(instruction_tracing, "instruction tracing section", false)                 \
++                                                                               \
+   /* GC proposal (early prototype, might change dramatically) */               \
+   /* Official proposal: https://github.com/WebAssembly/gc */                   \
+   /* Prototype engineering spec: https://bit.ly/3cWcm6Q */                     \
+diff --git a/src/wasm/wasm-module.h b/src/wasm/wasm-module.h
+index 2b267ea..66fb8d5 100644
+--- a/src/wasm/wasm-module.h
++++ b/src/wasm/wasm-module.h
+@@ -580,6 +580,8 @@
+   std::vector<WasmElemSegment> elem_segments;
+   std::vector<WasmCompilationHint> compilation_hints;
+   BranchHintInfo branch_hints;
++  // Pairs of module offsets and mark id.
++  std::vector<std::pair<uint32_t, uint32_t>> inst_traces;
+   mutable TypeFeedbackStorage type_feedback;
+ 
+   ModuleOrigin origin = kWasmOrigin;  // origin of the module
+

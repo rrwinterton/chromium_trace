@@ -1,0 +1,1066 @@
+diff --git a/experimental/redline/wasm/typing.cc b/experimental/redline/wasm/typing.cc
+index 5880ae98108..ab51137c0b7 100644
+--- a/experimental/redline/wasm/typing.cc
++++ b/experimental/redline/wasm/typing.cc
+@@ -186,6 +186,7 @@ class RecordingInterface {
+   explicit RecordingInterface(redline::wasm::RecordingState* state)
+       : state_(state) {}
+ 
++  void TraceInstruction(FullDecoder*, uint32_t) {}
+   void StartFunction(FullDecoder*) {}
+ 
+   void StartFunctionBody(FullDecoder* decoder, Control*) {
+diff --git a/src/codegen/x64/assembler-x64.cc b/src/codegen/x64/assembler-x64.cc
+index 78fc0e588d3..eb0c792d03d 100644
+--- a/src/codegen/x64/assembler-x64.cc
++++ b/src/codegen/x64/assembler-x64.cc
+@@ -2229,6 +2229,50 @@ void Assembler::Nop(int n) {
+   } while (n);
+ }
+ 
++void Assembler::emit_trace_instruction(Immediate markid) {
++  EnsureSpace ensure_space(this);
++  if (v8_flags.wasm_trace_native != nullptr &&
++      !strcmp(v8_flags.wasm_trace_native, "cpuid")) {
++    // This is the optionally selected cpuid sequence which computes a magic
++    // number based upon the markid. The low 16 bits of the magic number are
++    // 0x4711 and the high 16 bits are the low 16 bits of the markid. This
++    // magic number gets moved into the eax register.
++    uint32_t magic_num = 0x4711 | (static_cast<uint32_t>(markid.value_) << 16);
++
++    pushq(rax);
++    pushq(rbx);
++    pushq(rcx);
++    pushq(rdx);
++    movl(rax, Immediate(magic_num));
++    cpuid();
++    popq(rdx);
++    popq(rcx);
++    popq(rbx);
++    popq(rax);
++  } else if (v8_flags.wasm_trace_native != nullptr &&
++             !strcmp(v8_flags.wasm_trace_native, "int3")) {
++    // Emit a breakpoint trap (`int3`) with `markid` loaded into `ebx`,
++    // matching the register convention of the default sscmark sequence.
++    pushq(rbx);
++    movl(rbx, markid);
++    int3();
++    popq(rbx);
++  } else {
++    // This is the default triple-nop sequence, an sscmark. The markid is moved
++    // into the ebx register and then the triple-nop sequence is executed. The
++    // three nops are prefixed by prefix.64 and prefix.67. The entire sequence
++    // becomes "prefix.64 prefix.67 nop nop nop".
++    pushq(rbx);
++    movl(rbx, markid);
++    emit(0x64);
++    emit(0x67);
++    nop();
++    nop();
++    nop();
++    popq(rbx);
++  }
++}
++
+ void Assembler::popq(Register dst) {
+   EnsureSpace ensure_space(this);
+   emit_optional_rex2_or_rex_32(dst);
+diff --git a/src/codegen/x64/assembler-x64.h b/src/codegen/x64/assembler-x64.h
+index e5df06d0cee..ae073ceb200 100644
+--- a/src/codegen/x64/assembler-x64.h
++++ b/src/codegen/x64/assembler-x64.h
+@@ -954,6 +954,8 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
+   //    pc_offset
+   void AlignForJCCErratum(int inst_size);
+ 
++  void emit_trace_instruction(Immediate markid);
++
+   // Aligns code to something that's optimal for a jump target for the platform.
+   void CodeTargetAlign();
+   void SwitchTargetAlign() { CodeTargetAlign(); }
+diff --git a/src/compiler/backend/arm64/instruction-selector-arm64.cc b/src/compiler/backend/arm64/instruction-selector-arm64.cc
+index e310429c4d6..6dbeb07aff3 100644
+--- a/src/compiler/backend/arm64/instruction-selector-arm64.cc
++++ b/src/compiler/backend/arm64/instruction-selector-arm64.cc
+@@ -1217,6 +1217,8 @@ std::tuple<InstructionCode, ImmediateMode> GetStoreOpcodeAndImmediate(
+ 
+ }  // namespace
+ 
++void InstructionSelector::VisitTraceInstruction(OpIndex node) {}
++
+ void InstructionSelector::VisitStackSlot(OpIndex node) {
+   const StackSlotOp& stack_slot = Cast<StackSlotOp>(node);
+   int slot = frame_->AllocateSpillSlot(stack_slot.size, stack_slot.alignment,
+diff --git a/src/compiler/backend/instruction-selector.cc b/src/compiler/backend/instruction-selector.cc
+index f7f23ab3914..00618b02bd7 100644
+--- a/src/compiler/backend/instruction-selector.cc
++++ b/src/compiler/backend/instruction-selector.cc
+@@ -4213,6 +4213,13 @@ void InstructionSelector::VisitNode(OpIndex node) {
+     case Opcode::kComment:
+       return VisitComment(node);
+ 
++    case Opcode::kTraceInstruction:
++#if V8_TARGET_ARCH_X64
++      return VisitTraceInstruction(node);
++#else
++      return;
++#endif
++
+ #if V8_ENABLE_SIMD128
+     case Opcode::kSimd128Constant: {
+       const Simd128ConstantOp& constant = op.Cast<Simd128ConstantOp>();
+diff --git a/src/compiler/backend/instruction-selector.h b/src/compiler/backend/instruction-selector.h
+index eaa62b7e7ad..f01fc6da062 100644
+--- a/src/compiler/backend/instruction-selector.h
++++ b/src/compiler/backend/instruction-selector.h
+@@ -1328,6 +1328,7 @@ class V8_EXPORT_PRIVATE InstructionSelector final
+   DECLARE_GENERATOR_T(Int64AbsWithOverflow)
+   DECLARE_GENERATOR_T(TruncateFloat64ToUint32)
+   DECLARE_GENERATOR_T(SignExtendWord32ToInt64)
++  DECLARE_GENERATOR_T(TraceInstruction)
+   DECLARE_GENERATOR_T(MemoryBarrier)
+   DECLARE_GENERATOR_T(Pause)
+   DECLARE_GENERATOR_T(LoadStackCheckOffset)
+diff --git a/src/compiler/backend/x64/code-generator-x64.cc b/src/compiler/backend/x64/code-generator-x64.cc
+index 70228a11c6d..c2cd6701992 100644
+--- a/src/compiler/backend/x64/code-generator-x64.cc
++++ b/src/compiler/backend/x64/code-generator-x64.cc
+@@ -1903,6 +1903,10 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
+     MaybeEmitVZeroUpper(masm(), instructions());
+   }
+   switch (arch_opcode) {
++    case kX64TraceInstruction: {
++      __ emit_trace_instruction(i.InputImmediate(0));
++      break;
++    }
+     case kArchCallCodeObject: {
+       // We need to manually manage the sandboxing mode here and cannot let
+       // CallBuiltin do that since we assume that the last instruction emitted
+diff --git a/src/compiler/backend/x64/instruction-codes-x64.h b/src/compiler/backend/x64/instruction-codes-x64.h
+index 7292097c2b3..9825ee7652c 100644
+--- a/src/compiler/backend/x64/instruction-codes-x64.h
++++ b/src/compiler/backend/x64/instruction-codes-x64.h
+@@ -395,6 +395,7 @@ namespace compiler {
+   V(X64I32x8ExtMulI16x8U)                            \
+   V(X64I16x16ExtMulI8x16S)                           \
+   V(X64I16x16ExtMulI8x16U)                           \
++  V(X64TraceInstruction)                             \
+   V(X64F32x8Pmin)                                    \
+   V(X64F32x8Pmax)                                    \
+   V(X64F64x4Pmin)                                    \
+diff --git a/src/compiler/backend/x64/instruction-scheduler-x64.cc b/src/compiler/backend/x64/instruction-scheduler-x64.cc
+index 8495edf64ed..924586bd866 100644
+--- a/src/compiler/backend/x64/instruction-scheduler-x64.cc
++++ b/src/compiler/backend/x64/instruction-scheduler-x64.cc
+@@ -30,6 +30,8 @@ ArchInstResource InstructionScheduler::GetInstructionResource(
+ int InstructionScheduler::GetTargetInstructionFlags(
+     const Instruction* instr) const {
+   switch (instr->arch_opcode()) {
++    case kX64TraceInstruction:
++      return kHasSideEffect;
+     case kX64Add:
+     case kX64Add32:
+     case kX64Add64_3:
+diff --git a/src/compiler/backend/x64/instruction-selector-x64.cc b/src/compiler/backend/x64/instruction-selector-x64.cc
+index 0ee315efce9..79110071835 100644
+--- a/src/compiler/backend/x64/instruction-selector-x64.cc
++++ b/src/compiler/backend/x64/instruction-selector-x64.cc
+@@ -1078,6 +1078,13 @@ void VisitMinOrMax(InstructionSelector* selector, OpIndex node,
+ #endif  // V8_ENABLE_SIMD128
+ }  // namespace
+ 
++void InstructionSelector::VisitTraceInstruction(OpIndex node) {
++  X64OperandGenerator g(this);
++  const TraceInstructionOp& trace = Cast<TraceInstructionOp>(node);
++  Emit(kX64TraceInstruction, g.NoOutput(),
++       g.TempImmediate(static_cast<int32_t>(trace.markid)));
++}
++
+ void InstructionSelector::VisitStackSlot(OpIndex node) {
+   const StackSlotOp& stack_slot = Cast<StackSlotOp>(node);
+   int slot = frame_->AllocateSpillSlot(stack_slot.size, stack_slot.alignment,
+diff --git a/src/compiler/machine-operator.cc b/src/compiler/machine-operator.cc
+index 26eae02d894..b683e628ea1 100644
+--- a/src/compiler/machine-operator.cc
++++ b/src/compiler/machine-operator.cc
+@@ -1788,6 +1788,12 @@ const OptionalOperator MachineOperatorBuilder::ChangeFloat16RawBitsToFloat64() {
+ OVERFLOW_OP_LIST(OVERFLOW_OP)
+ #undef OVERFLOW_OP
+ 
++const Operator* MachineOperatorBuilder::TraceInstruction(uint32_t markid) {
++  return zone_->New<Operator1<uint32_t>>(
++      IrOpcode::kTraceInstruction, Operator::kNoDeopt | Operator::kNoThrow,
++      "TraceInstruction", 0, 1, 1, 0, 1, 0, markid);
++}
++
+ const Operator* MachineOperatorBuilder::Load(LoadRepresentation rep) {
+   DCHECK(!rep.IsMapWord());
+ #define LOAD(Type)                  \
+diff --git a/src/compiler/machine-operator.h b/src/compiler/machine-operator.h
+index 575755c436f..d32a1ccb253 100644
+--- a/src/compiler/machine-operator.h
++++ b/src/compiler/machine-operator.h
+@@ -1061,6 +1061,8 @@ class V8_EXPORT_PRIVATE MachineOperatorBuilder final
+ 
+ #endif  // V8_ENABLE_SIMD128
+ 
++  const Operator* TraceInstruction(uint32_t markid);
++
+   // load [base + index]
+   const Operator* Load(LoadRepresentation rep);
+   const Operator* LoadImmutable(LoadRepresentation rep);
+diff --git a/src/compiler/opcodes.h b/src/compiler/opcodes.h
+index 6d7b003c2b1..2e2b0714ad3 100644
+--- a/src/compiler/opcodes.h
++++ b/src/compiler/opcodes.h
+@@ -792,110 +792,111 @@
+   V(Word64AtomicExchange)            \
+   V(Word64AtomicCompareExchange)
+ 
+-#define MACHINE_OP_LIST(V)                  \
+-  MACHINE_UNOP_32_LIST(V)                   \
+-  MACHINE_BINOP_32_LIST(V)                  \
+-  MACHINE_BINOP_64_LIST(V)                  \
+-  MACHINE_COMPARE_BINOP_LIST(V)             \
+-  MACHINE_FLOAT32_BINOP_LIST(V)             \
+-  MACHINE_FLOAT32_UNOP_LIST(V)              \
+-  MACHINE_FLOAT64_BINOP_LIST(V)             \
+-  MACHINE_FLOAT64_UNOP_LIST(V)              \
+-  MACHINE_ATOMIC_OP_LIST(V)                 \
+-  V(AbortCSADcheck)                         \
+-  V(DebugBreak)                             \
+-  V(Comment)                                \
+-  V(Load)                                   \
+-  V(LoadImmutable)                          \
+-  V(Store)                                  \
+-  V(StorePair)                              \
+-  V(StoreTrustedPointer)                    \
+-  V(StackSlot)                              \
+-  V(Word32Popcnt)                           \
+-  V(Word64Popcnt)                           \
+-  V(Word64Clz)                              \
+-  V(Word64Ctz)                              \
+-  V(Word64ClzLowerable)                     \
+-  V(Word64CtzLowerable)                     \
+-  V(Word64ReverseBits)                      \
+-  V(Word64ReverseBytes)                     \
+-  V(Simd128ReverseBytes)                    \
+-  V(Int64AbsWithOverflow)                   \
+-  V(BitcastTaggedToWord)                    \
+-  V(BitcastTaggedToWordForTagAndSmiBits)    \
+-  V(BitcastWordToTagged)                    \
+-  V(BitcastWordToTaggedSigned)              \
+-  V(TruncateFloat64ToWord32)                \
+-  V(ChangeFloat32ToFloat64)                 \
+-  V(ChangeFloat64ToInt32)                   \
+-  V(ChangeFloat64ToInt64)                   \
+-  V(ChangeFloat64ToUint32)                  \
+-  V(ChangeFloat64ToUint64)                  \
+-  V(Float64SilenceNaN)                      \
+-  V(TruncateFloat64ToInt64)                 \
+-  V(TruncateFloat64ToUint32)                \
+-  V(TruncateFloat32ToInt32)                 \
+-  V(TruncateFloat32ToUint32)                \
+-  V(TryTruncateFloat32ToInt64)              \
+-  V(TryTruncateFloat64ToInt64)              \
+-  V(TryTruncateFloat32ToUint64)             \
+-  V(TryTruncateFloat64ToUint64)             \
+-  V(TryTruncateFloat64ToInt32)              \
+-  V(TryTruncateFloat64ToUint32)             \
+-  V(ChangeInt32ToFloat64)                   \
+-  V(ChangeInt32ToInt64)                     \
+-  V(ChangeInt64ToFloat64)                   \
+-  V(ChangeUint32ToFloat64)                  \
+-  V(ChangeUint32ToUint64)                   \
+-  V(ChangeFloat16RawBitsToFloat64)          \
+-  V(TruncateFloat64ToFloat32)               \
+-  V(TruncateFloat64ToFloat16RawBits)        \
+-  V(TruncateInt64ToInt32)                   \
+-  V(RoundFloat64ToInt32)                    \
+-  V(RoundInt32ToFloat32)                    \
+-  V(RoundInt64ToFloat32)                    \
+-  V(RoundInt64ToFloat64)                    \
+-  V(RoundUint32ToFloat32)                   \
+-  V(RoundUint64ToFloat32)                   \
+-  V(RoundUint64ToFloat64)                   \
+-  V(BitcastFloat32ToInt32)                  \
+-  V(BitcastFloat64ToInt64)                  \
+-  V(BitcastInt32ToFloat32)                  \
+-  V(BitcastInt64ToFloat64)                  \
+-  V(Float64ExtractLowWord32)                \
+-  V(Float64ExtractHighWord32)               \
+-  V(Float64InsertLowWord32)                 \
+-  V(Float64InsertHighWord32)                \
+-  V(Word32Select)                           \
+-  V(Word64Select)                           \
+-  V(Float32Select)                          \
+-  V(Float64Select)                          \
+-  V(LoadStackCheckOffset)                   \
+-  V(LoadFramePointer)                       \
+-  IF_WASM(V, LoadStackPointer)              \
+-  IF_WASM(V, SetStackPointer)               \
+-  V(LoadParentFramePointer)                 \
+-  V(LoadRootRegister)                       \
+-  V(UnalignedLoad)                          \
+-  V(UnalignedStore)                         \
+-  V(Int32PairAdd)                           \
+-  V(Int32PairSub)                           \
+-  V(Int32PairMul)                           \
+-  V(Word32PairShl)                          \
+-  V(Word32PairShr)                          \
+-  V(Word32PairSar)                          \
+-  V(TrappingLoad)                           \
+-  V(TrappingStore)                          \
+-  V(LoadTrapOnNull)                         \
+-  V(StoreTrapOnNull)                        \
+-  V(MemoryBarrier)                          \
+-  V(SignExtendWord8ToInt32)                 \
+-  V(SignExtendWord16ToInt32)                \
+-  V(SignExtendWord8ToInt64)                 \
+-  V(SignExtendWord16ToInt64)                \
+-  V(SignExtendWord32ToInt64)                \
+-  IF_HARDWARE_SANDBOX(V, SwitchSandboxMode) \
+-  V(StackPointerGreaterThan)
++#define MACHINE_OP_LIST(V)               \
++  MACHINE_UNOP_32_LIST(V)                \
++  MACHINE_BINOP_32_LIST(V)               \
++  MACHINE_BINOP_64_LIST(V)               \
++  MACHINE_COMPARE_BINOP_LIST(V)          \
++  MACHINE_FLOAT32_BINOP_LIST(V)          \
++  MACHINE_FLOAT32_UNOP_LIST(V)           \
++  MACHINE_FLOAT64_BINOP_LIST(V)          \
++  MACHINE_FLOAT64_UNOP_LIST(V)           \
++  MACHINE_ATOMIC_OP_LIST(V)              \
++  V(AbortCSADcheck)                      \
++  V(DebugBreak)                          \
++  V(Comment)                             \
++  V(Load)                                \
++  V(LoadImmutable)                       \
++  V(Store)                               \
++  V(StorePair)                           \
++  V(StoreTrustedPointer)                 \
++  V(StackSlot)                           \
++  V(Word32Popcnt)                        \
++  V(Word64Popcnt)                        \
++  V(Word64Clz)                           \
++  V(Word64Ctz)                           \
++  V(Word64ClzLowerable)                  \
++  V(Word64CtzLowerable)                  \
++  V(Word64ReverseBits)                   \
++  V(Word64ReverseBytes)                  \
++  V(Simd128ReverseBytes)                 \
++  V(Int64AbsWithOverflow)                \
++  V(BitcastTaggedToWord)                 \
++  V(BitcastTaggedToWordForTagAndSmiBits) \
++  V(BitcastWordToTagged)                 \
++  V(BitcastWordToTaggedSigned)           \
++  V(TruncateFloat64ToWord32)             \
++  V(ChangeFloat32ToFloat64)              \
++  V(ChangeFloat64ToInt32)                \
++  V(ChangeFloat64ToInt64)                \
++  V(ChangeFloat64ToUint32)               \
++  V(ChangeFloat64ToUint64)               \
++  V(Float64SilenceNaN)                   \
++  V(TruncateFloat64ToInt64)              \
++  V(TruncateFloat64ToUint32)             \
++  V(TruncateFloat32ToInt32)              \
++  V(TruncateFloat32ToUint32)             \
++  V(TryTruncateFloat32ToInt64)           \
++  V(TryTruncateFloat64ToInt64)           \
++  V(TryTruncateFloat32ToUint64)          \
++  V(TryTruncateFloat64ToUint64)          \
++  V(TryTruncateFloat64ToInt32)           \
++  V(TryTruncateFloat64ToUint32)          \
++  V(ChangeInt32ToFloat64)                \
++  V(ChangeInt32ToInt64)                  \
++  V(ChangeInt64ToFloat64)                \
++  V(ChangeUint32ToFloat64)               \
++  V(ChangeUint32ToUint64)                \
++  V(ChangeFloat16RawBitsToFloat64)       \
++  V(TruncateFloat64ToFloat32)            \
++  V(TruncateFloat64ToFloat16RawBits)     \
++  V(TruncateInt64ToInt32)                \
++  V(RoundFloat64ToInt32)                 \
++  V(RoundInt32ToFloat32)                 \
++  V(RoundInt64ToFloat32)                 \
++  V(RoundInt64ToFloat64)                 \
++  V(RoundUint32ToFloat32)                \
++  V(RoundUint64ToFloat32)                \
++  V(RoundUint64ToFloat64)                \
++  V(BitcastFloat32ToInt32)               \
++  V(BitcastFloat64ToInt64)               \
++  V(BitcastInt32ToFloat32)               \
++  V(BitcastInt64ToFloat64)               \
++  V(Float64ExtractLowWord32)             \
++  V(Float64ExtractHighWord32)            \
++  V(Float64InsertLowWord32)              \
++  V(Float64InsertHighWord32)             \
++  V(Word32Select)                        \
++  V(Word64Select)                        \
++  V(Float32Select)                       \
++  V(Float64Select)                       \
++  V(LoadStackCheckOffset)                \
++  V(LoadFramePointer)                    \
++  IF_WASM(V, LoadStackPointer)           \
++  IF_WASM(V, SetStackPointer)            \
++  V(LoadParentFramePointer)              \
++  V(LoadRootRegister)                    \
++  V(UnalignedLoad)                       \
++  V(UnalignedStore)                      \
++  V(Int32PairAdd)                        \
++  V(Int32PairSub)                        \
++  V(Int32PairMul)                        \
++  V(Word32PairShl)                       \
++  V(Word32PairShr)                       \
++  V(Word32PairSar)                       \
++  V(TrappingLoad)                        \
++  V(TrappingStore)                       \
++  V(LoadTrapOnNull)                      \
++  V(StoreTrapOnNull)                     \
++  V(MemoryBarrier)                       \
++  V(SignExtendWord8ToInt32)              \
++  V(SignExtendWord16ToInt32)             \
++  V(SignExtendWord8ToInt64)              \
++  V(SignExtendWord16ToInt64)             \
++  V(SignExtendWord32ToInt64)             \
++  V(StackPointerGreaterThan)             \
++  V(TraceInstruction)                    \
++  IF_HARDWARE_SANDBOX(V, SwitchSandboxMode)
+ 
+ #define MACHINE_SIMD128_OP_LIST(V)           \
+   IF_SIMD128(V, F64x2Splat)                  \
+@@ -1400,7 +1401,7 @@ class V8_EXPORT_PRIVATE IrOpcode {
+ 
+   // Returns true if opcode for machine operator.
+   static bool IsMachineOpcode(Value value) {
+-    return kWord32Clz <= value && value <= kStackPointerGreaterThan;
++    return kWord32Clz <= value && value <= kTraceInstruction;
+   }
+ 
+   // Returns true iff opcode is a machine-level constant.
+diff --git a/src/compiler/simplified-lowering-verifier.cc b/src/compiler/simplified-lowering-verifier.cc
+index 367e86c6a77..7f5f5288388 100644
+--- a/src/compiler/simplified-lowering-verifier.cc
++++ b/src/compiler/simplified-lowering-verifier.cc
+@@ -477,6 +477,7 @@ void SimplifiedLoweringVerifier::VisitNode(Node* node,
+       CASE(TailCall)
+       CASE(Terminate)
+       CASE(Throw)
++      CASE(TraceInstruction)
+       // Constant operators
+       CASE(TaggedIndexConstant)
+       CASE(Float32Constant)
+diff --git a/src/compiler/turbofan-typer.cc b/src/compiler/turbofan-typer.cc
+index c9185eb80b1..8b8148c5f2f 100644
+--- a/src/compiler/turbofan-typer.cc
++++ b/src/compiler/turbofan-typer.cc
+@@ -264,6 +264,7 @@ class Typer::Visitor : public Reducer {
+       DECLARE_IMPOSSIBLE_CASE(SignExtendWord16ToInt64)
+       DECLARE_IMPOSSIBLE_CASE(SignExtendWord32ToInt64)
+       DECLARE_IMPOSSIBLE_CASE(StackPointerGreaterThan)
++      DECLARE_IMPOSSIBLE_CASE(TraceInstruction)
+ 
+ #undef DECLARE_IMPOSSIBLE_CASE
+       UNREACHABLE();
+diff --git a/src/compiler/turboshaft/assembler.h b/src/compiler/turboshaft/assembler.h
+index 015cbfe9959..3b024eb0556 100644
+--- a/src/compiler/turboshaft/assembler.h
++++ b/src/compiler/turboshaft/assembler.h
+@@ -3002,6 +3002,10 @@ class AssemblerOpInterface : public Next {
+ 
+   OpIndex Pause() { return ReduceIfReachablePause(); }
+ 
++  OpIndex TraceInstruction(uint32_t markid) {
++    return ReduceIfReachableTraceInstruction(markid);
++  }
++
+   OpIndex Load(OpIndex base, OptionalOpIndex index, LoadOp::Kind kind,
+                MemoryRepresentation loaded_rep,
+                RegisterRepresentation result_rep, int32_t offset = 0,
+diff --git a/src/compiler/turboshaft/operations.h b/src/compiler/turboshaft/operations.h
+index b89542664e8..3ebca526026 100644
+--- a/src/compiler/turboshaft/operations.h
++++ b/src/compiler/turboshaft/operations.h
+@@ -353,6 +353,7 @@ using Variable = SnapshotTable<OpIndex, VariableData>::Key;
+   V(Dead)                                    \
+   V(AbortCSADcheck)                          \
+   V(Pause)                                   \
++  V(TraceInstruction)                        \
+   IF_HARDWARE_SANDBOX(V, SwitchSandboxMode)
+ 
+ // TODO(dmercadier): StringToCaseIntl is not a JS but rather a Simplified
+@@ -3816,6 +3817,26 @@ struct PauseOp : FixedArityOperationT<0, PauseOp> {
+   auto options() const { return std::tuple{}; }
+ };
+ 
++// Emits a native trace-marker instruction carrying `markid` for external
++// hardware/simulator tracers without altering WebAssembly semantics.
++struct TraceInstructionOp : FixedArityOperationT<0, TraceInstructionOp> {
++  uint32_t markid;
++
++  // Trace markers have no dataflow outputs and must not be optimized away.
++  static constexpr OpEffects effects = OpEffects().RequiredWhenUnused();
++
++  explicit TraceInstructionOp(uint32_t markid) : markid(markid) {}
++
++  base::Vector<const RegisterRepresentation> outputs_rep() const { return {}; }
++
++  base::Vector<const MaybeRegisterRepresentation> inputs_rep(
++      ZoneVector<MaybeRegisterRepresentation>& storage) const {
++    return {};
++  }
++
++  auto options() const { return std::tuple{markid}; }
++};
++
+ // Store `value` to: base + offset + index * 2^element_size_log2.
+ // For Kind::tagged_base: subtract kHeapObjectTag,
+ //                        `base` has to be the object start.
+diff --git a/src/compiler/turboshaft/value-numbering-reducer.h b/src/compiler/turboshaft/value-numbering-reducer.h
+index 47757b83122..53f7fbdb80f 100644
+--- a/src/compiler/turboshaft/value-numbering-reducer.h
++++ b/src/compiler/turboshaft/value-numbering-reducer.h
+@@ -149,6 +149,10 @@ class ValueNumberingReducer : public Next {
+       /* We don't want to GVN comments. */
+       return false;
+     }
++    if constexpr (opcode == Opcode::kTraceInstruction) {
++      /* We don't want to GVN trace markers. */
++      return false;
++    }
+     if constexpr (std::is_same_v<Op, PendingLoopPhiOp>) {
+       // Cannot GVN PendingLoopPhis because we are missing the backedge input.
+       return false;
+diff --git a/src/compiler/turboshaft/wasm-in-js-inlining-reducer-inl.h b/src/compiler/turboshaft/wasm-in-js-inlining-reducer-inl.h
+index e738988952c..a237b037ad6 100644
+--- a/src/compiler/turboshaft/wasm-in-js-inlining-reducer-inl.h
++++ b/src/compiler/turboshaft/wasm-in-js-inlining-reducer-inl.h
+@@ -1044,6 +1044,9 @@ class WasmInJsInliningInterface {
+   BAILOUT_WASM_OP(StringHash)
+ 
+   // Misc. proposals:
++  void TraceInstruction(FullDecoder* decoder, uint32_t markid) {
++    __ TraceInstruction(markid);
++  }
+   BAILOUT_WASM_OP(WideOp2)
+   BAILOUT_WASM_OP(WideOp4)
+ 
+diff --git a/src/compiler/verifier.cc b/src/compiler/verifier.cc
+index 48b616da1c1..f925c54697e 100644
+--- a/src/compiler/verifier.cc
++++ b/src/compiler/verifier.cc
+@@ -2142,6 +2142,7 @@ void Verifier::Visitor::Check(Node* node, const AllNodes& all) {
+     case IrOpcode::kMajorGCForCompilerTesting:
+     case IrOpcode::kStaticAssert:
+     case IrOpcode::kStackPointerGreaterThan:
++    case IrOpcode::kTraceInstruction:
+ 
+ #define SIMD_MACHINE_OP_CASE(Name) case IrOpcode::k##Name:
+       MACHINE_SIMD128_OP_LIST(SIMD_MACHINE_OP_CASE)
+diff --git a/src/diagnostics/x64/disasm-x64.cc b/src/diagnostics/x64/disasm-x64.cc
+index 5116a046ebe..b60c30f9d9f 100644
+--- a/src/diagnostics/x64/disasm-x64.cc
++++ b/src/diagnostics/x64/disasm-x64.cc
+@@ -134,6 +134,7 @@ enum InstructionType {
+ enum Prefixes {
+   ESCAPE_PREFIX = 0x0F,
+   EVEX_PREFIX = 0x62,
++  SEGMENT_FS_OVERRIDE_PREFIX = 0x64,
+   OPERAND_SIZE_OVERRIDE_PREFIX = 0x66,
+   ADDRESS_SIZE_OVERRIDE_PREFIX = 0x67,
+   VEX3_PREFIX = 0xC4,
+@@ -329,6 +330,7 @@ class DisassemblerX64 {
+   uint8_t rex_ = 0;
+   uint8_t operand_size_ = 0;    // 0x66 or (without group 3 prefix) 0x0.
+   uint8_t group_1_prefix_ = 0;  // 0xF2, 0xF3, or (without group 1 prefix) 0.
++  uint8_t segment_prefix_ = 0;  // 0x64 or (without group 2 prefix) 0.
+   uint8_t address_size_prefix_ = 0;  // 0x67 or (without group 4 prefix) 0.
+   uint8_t vex_byte0_ = 0;            // 0xC4 or 0xC5.
+   uint8_t vex_byte1_ = 0;
+@@ -3247,6 +3249,8 @@ int DisassemblerX64::InstructionDecode(v8::base::Vector<char> out_buffer,
+       data += 2;
+       current = *data;
+       break;  // REX2 is the last prefix.
++    } else if (current == SEGMENT_FS_OVERRIDE_PREFIX) {
++      segment_prefix_ = current;
+     } else if (current == ADDRESS_SIZE_OVERRIDE_PREFIX) {
+       address_size_prefix_ = current;
+     } else {  // Not a prefix - an opcode.
+@@ -3284,6 +3288,12 @@ int DisassemblerX64::InstructionDecode(v8::base::Vector<char> out_buffer,
+     } else {
+       data += TwoByteOpcodeInstruction(data - 1) - 1;
+     }
++  } else if (segment_prefix_ != 0 && address_size_prefix_ != 0) {
++    if (*data == 0x90 && *(data + 1) == 0x90 && *(data + 2) == 0x90) {
++      AppendToBuffer("sscmark");
++      processed = true;
++      data += 3;
++    }
+   } else {
+     const InstructionDesc& idesc = instruction_table_->Get(current);
+     byte_size_operand_ = idesc.byte_size_operation;
+diff --git a/src/flags/feature-flags.h b/src/flags/feature-flags.h
+index 46b029cef82..ae547e405db 100644
+--- a/src/flags/feature-flags.h
++++ b/src/flags/feature-flags.h
+@@ -80,6 +80,11 @@
+                    "inline the Smi fast path of embedded feedback "            \
+                    "operations into JS baseline code")                         \
+                                                                                \
++  /* Instruction Tracing tool convention (early prototype, might change) */    \
++  /* Tool convention: https://github.com/WebAssembly/tool-conventions */       \
++  /* V8 side owner: jabraham */                                                \
++  WASM_FEATURE(instruction_tracing, "instruction tracing section")             \
++                                                                               \
+   /* Shared-Everything Threads proposal. */                                    \
+   /* https://github.com/WebAssembly/shared-everything-threads */               \
+   /* V8 side owner: manoskouk */                                               \
+diff --git a/src/flags/flag-definitions.h b/src/flags/flag-definitions.h
+index ff8d6e1fccf..7145cc15285 100644
+--- a/src/flags/flag-definitions.h
++++ b/src/flags/flag-definitions.h
+@@ -984,6 +984,12 @@ DEFINE_INT(efficiency_mode_delay_turbofan_multiply, 3,
+            "Delay tier-up to turbofan to a certain invocation count multipier "
+            "while in efficiency mode.")
+ 
++// Flag to select wasm trace mark type
++DEFINE_STRING(
++    wasm_trace_native, nullptr,
++    "Select which native code sequence to use for wasm trace instruction: "
++    "default, cpuid, or int3")
++
+ #ifdef V8_JITLESS
+ #define V8_JITLESS_BOOL true
+ DEFINE_BOOL_READONLY(jitless, true,
+diff --git a/src/wasm/baseline/liftoff-assembler.h b/src/wasm/baseline/liftoff-assembler.h
+index d00b1d38a69..ce6a6177db5 100644
+--- a/src/wasm/baseline/liftoff-assembler.h
++++ b/src/wasm/baseline/liftoff-assembler.h
+@@ -887,6 +887,8 @@ class LiftoffAssembler : public MacroAssembler {
+   inline void SpillDivRegisters() {}
+ #endif
+ 
++  inline void emit_trace_instruction(uint32_t markid);
++
+   // i32 binops.
+   inline void emit_i32_add(Register dst, Register lhs, Register rhs);
+   inline void emit_i32_addi(Register dst, Register lhs, int32_t imm);
+diff --git a/src/wasm/baseline/liftoff-compiler.cc b/src/wasm/baseline/liftoff-compiler.cc
+index 25719f6edad..227bd30b021 100644
+--- a/src/wasm/baseline/liftoff-compiler.cc
++++ b/src/wasm/baseline/liftoff-compiler.cc
+@@ -3657,6 +3657,12 @@ class LiftoffCompiler {
+ #endif
+   }
+ 
++  void TraceInstruction(FullDecoder* decoder, uint32_t markid) {
++#if V8_TARGET_ARCH_X64
++    __ emit_trace_instruction(markid);
++#endif
++  }
++
+   void I32Const(FullDecoder* decoder, Value* result, int32_t value) {
+     __ PushConstant(kI32, value);
+   }
+diff --git a/src/wasm/baseline/x64/liftoff-assembler-x64-inl.h b/src/wasm/baseline/x64/liftoff-assembler-x64-inl.h
+index 9ae3a8995f6..566264ccee5 100644
+--- a/src/wasm/baseline/x64/liftoff-assembler-x64-inl.h
++++ b/src/wasm/baseline/x64/liftoff-assembler-x64-inl.h
+@@ -1384,6 +1384,10 @@ void LiftoffAssembler::LoadSpillAddress(Register dst, int offset,
+   leaq(dst, liftoff::GetStackSlot(offset));
+ }
+ 
++void LiftoffAssembler::emit_trace_instruction(uint32_t markid) {
++  Assembler::emit_trace_instruction(Immediate(markid));
++}
++
+ void LiftoffAssembler::emit_i32_add(Register dst, Register lhs, Register rhs) {
+   if (lhs != dst) {
+     leal(dst, Operand(lhs, rhs, times_1, 0));
+diff --git a/src/wasm/function-body-decoder-impl.h b/src/wasm/function-body-decoder-impl.h
+index 0272df430f5..4892c7ca8b8 100644
+--- a/src/wasm/function-body-decoder-impl.h
++++ b/src/wasm/function-body-decoder-impl.h
+@@ -1495,6 +1495,7 @@ struct ControlBase : public PcForErrors<ValidationTag::validate> {
+   INTERFACE_NON_CONSTANT_FUNCTIONS(F)
+ 
+ #define INTERFACE_META_FUNCTIONS(F)    \
++  F(TraceInstruction, uint32_t value)  \
+   F(StartFunction)                     \
+   F(StartFunctionBody, Control* block) \
+   F(FinishFunction)                    \
+@@ -1777,6 +1778,10 @@ struct ControlBase : public PcForErrors<ValidationTag::validate> {
+   F(StringFromCodePoint, const Value& code_point, Value* result)               \
+   F(StringHash, const Value& string, Value* result)
+ 
++// This is a global constant invalid instruction trace, to be pointed at by
++// the current instruction trace pointer in the default case
++const std::pair<uint32_t, uint32_t> invalid_instruction_trace = {0, 0};
++
+ // A fast vector implementation, without implicit bounds checks (see
+ // https://crbug.com/1358853).
+ template <typename T>
+@@ -1901,7 +1906,22 @@ class WasmDecoder : public Decoder {
+         module_(module),
+         enabled_(enabled),
+         detected_(detected),
+-        sig_(sig) {}
++        sig_(sig) {
++    current_inst_trace_ = &invalid_instruction_trace;
++    if (V8_UNLIKELY(module_ && !module_->inst_traces.empty())) {
++      auto last_trace = module_->inst_traces.end() - 1;
++      auto first_inst_trace =
++          std::lower_bound(module_->inst_traces.begin(), last_trace,
++                           std::make_pair(buffer_offset, 0),
++                           [](const std::pair<uint32_t, uint32_t>& a,
++                              const std::pair<uint32_t, uint32_t>& b) {
++                             return a.first < b.first;
++                           });
++      if (V8_UNLIKELY(first_inst_trace != last_trace)) {
++        current_inst_trace_ = &*first_inst_trace;
++      }
++    }
++  }
+ 
+   Zone* zone() const { return zone_; }
+ 
+@@ -3121,6 +3141,7 @@ class WasmDecoder : public Decoder {
+   const WasmEnabledFeatures enabled_;
+   WasmDetectedFeatures* detected_;
+   const FunctionSig* sig_;
++  const std::pair<uint32_t, uint32_t>* current_inst_trace_;
+ };
+ 
+ // Only call this in contexts where {current_code_reachable_and_ok_} is known to
+@@ -3387,30 +3408,59 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
+       CALL_INTERFACE_IF_OK_AND_REACHABLE(StartFunctionBody, c);
+     }
+ 
+-    // Decode the function body.
+-    while (this->pc_ < this->end_) {
+-      // Most operations only grow the stack by at least one element (unary
+-      // and binary operations, local.get, constants, ...). Thus check that
+-      // there is enough space for those operations centrally, and avoid any
+-      // bounds checks in those operations.
+-      stack_.EnsureMoreCapacity(1, this->zone_);
+-      uint8_t first_byte = *this->pc_;
+-      WasmOpcode opcode = static_cast<WasmOpcode>(first_byte);
+-      CALL_INTERFACE_IF_OK_AND_REACHABLE(NextInstruction, opcode);
+-      int len;
+-      // Allowing two of the most common decoding functions to get inlined
+-      // appears to be the sweet spot.
+-      // Handling _all_ opcodes via a giant switch-statement has been tried
+-      // and found to be slower than calling through the handler table.
+-      if (opcode == kExprLocalGet) {
+-        len = WasmFullDecoder::DecodeLocalGet(this, opcode);
+-      } else if (opcode == kExprI32Const) {
+-        len = WasmFullDecoder::DecodeI32Const(this, opcode);
+-      } else {
++    if (V8_LIKELY(this->current_inst_trace_->first == 0)) {
++      // Decode the function body.
++      while (this->pc_ < this->end_) {
++        // Most operations only grow the stack by at least one element (unary
++        // and binary operations, local.get, constants, ...). Thus check that
++        // there is enough space for those operations centrally, and avoid any
++        // bounds checks in those operations.
++        stack_.EnsureMoreCapacity(1, this->zone_);
++        uint8_t first_byte = *this->pc_;
++        WasmOpcode opcode = static_cast<WasmOpcode>(first_byte);
++        CALL_INTERFACE_IF_OK_AND_REACHABLE(NextInstruction, opcode);
++        int len;
++        // Allowing two of the most common decoding functions to get inlined
++        // appears to be the sweet spot.
++        // Handling _all_ opcodes via a giant switch-statement has been tried
++        // and found to be slower than calling through the handler table.
++        if (opcode == kExprLocalGet) {
++          len = WasmFullDecoder::DecodeLocalGet(this, opcode);
++        } else if (opcode == kExprI32Const) {
++          len = WasmFullDecoder::DecodeI32Const(this, opcode);
++        } else {
++          OpcodeHandler handler = GetOpcodeHandler(first_byte);
++          len = (*handler)(this, opcode);
++        }
++        this->pc_ += len;
++      }
++
++    } else {
++      // Decode the function body.
++      while (this->pc_ < this->end_) {
++        DCHECK(this->current_inst_trace_->first == 0 ||
++               this->current_inst_trace_->first >= this->pc_offset());
++        if (V8_UNLIKELY(this->current_inst_trace_->first ==
++                        this->pc_offset())) {
++          TRACE("Emit trace at 0x%x with ID[0x%x]\n", this->pc_offset(),
++                this->current_inst_trace_->second);
++          CALL_INTERFACE_IF_OK_AND_REACHABLE(TraceInstruction,
++                                             this->current_inst_trace_->second);
++          this->current_inst_trace_++;
++        }
++
++        // Most operations only grow the stack by at least one element (unary
++        // and binary operations, local.get, constants, ...). Thus check that
++        // there is enough space for those operations centrally, and avoid any
++        // bounds checks in those operations.
++        stack_.EnsureMoreCapacity(1, this->zone_);
++        uint8_t first_byte = *this->pc_;
++        WasmOpcode opcode = static_cast<WasmOpcode>(first_byte);
++        CALL_INTERFACE_IF_OK_AND_REACHABLE(NextInstruction, opcode);
+         OpcodeHandler handler = GetOpcodeHandler(first_byte);
+-        len = (*handler)(this, opcode);
++        int len = (*handler)(this, opcode);
++        this->pc_ += len;
+       }
+-      this->pc_ += len;
+     }
+ 
+     // Even without validation, compilation could fail because of bailouts,
+diff --git a/src/wasm/module-decoder-impl.h b/src/wasm/module-decoder-impl.h
+index 041d2fb2f2e..b0a51140e31 100644
+--- a/src/wasm/module-decoder-impl.h
++++ b/src/wasm/module-decoder-impl.h
+@@ -140,6 +140,7 @@ inline SectionCode IdentifyUnknownSectionInternal(Decoder* decoder,
+   static constexpr SpecialSectionPair kSpecialSections[]{
+       {kNameString, kNameSectionCode},
+       {kSourceMappingURLString, kSourceMappingURLSectionCode},
++      {kInstTraceString, kInstTraceSectionCode},
+       {kBranchHintsString, kBranchHintsSectionCode},
+       {kCompilationPriorityString, kCompilationPrioritySectionCode},
+       {kInstructionFrequenciesString, kInstFrequenciesSectionCode},
+@@ -473,6 +474,15 @@ class ModuleDecoderImpl : public Decoder {
+       case kBuildIdSectionCode:
+         DecodeBuildIdSection();
+         break;
++      case kInstTraceSectionCode:
++        if (enabled_features_.has_instruction_tracing()) {
++          DecodeInstTraceSection();
++        } else {
++          // Ignore this section when feature is disabled. It is an optional
++          // custom section anyways.
++          consume_bytes(static_cast<uint32_t>(end_ - start_), nullptr);
++        }
++        break;
+       case kBranchHintsSectionCode:
+         DecodeBranchHintsSection();
+         break;
+@@ -1529,6 +1539,9 @@ class ModuleDecoderImpl : public Decoder {
+     }
+     CheckFunctionsCount(functions_count, code_section_start);
+ 
++    auto inst_traces_it = this->inst_traces_.begin();
++    std::vector<std::pair<uint32_t, uint32_t>> inst_traces;
++
+     for (uint32_t i = 0; ok() && i < functions_count; ++i) {
+       int function_index = module_->num_imported_functions + i;
+       if (tracer_) {
+@@ -1551,6 +1564,26 @@ class ModuleDecoderImpl : public Decoder {
+       consume_bytes(size, "function body");
+       if (V8_UNLIKELY(failed())) break;
+       DecodeFunctionBody(function_index, size, offset);
++
++      // Now that the function has been decoded, we can compute module offsets.
++      for (; inst_traces_it != this->inst_traces_.end() &&
++             std::get<0>(*inst_traces_it) == i;
++           ++inst_traces_it) {
++        uint32_t trace_offset = offset + std::get<1>(*inst_traces_it);
++        uint32_t mark_id = std::get<2>(*inst_traces_it);
++        std::pair<uint32_t, uint32_t> trace_mark = {trace_offset, mark_id};
++        inst_traces.push_back(trace_mark);
++      }
++    }
++    // If we have actually decoded traces and they were all decoded without
++    // error, then we can move them to the module. If any errors are found, it
++    // is safe to throw away all traces.
++    if (V8_UNLIKELY(!inst_traces.empty() &&
++                    inst_traces_it == this->inst_traces_.end())) {
++      // This adds an invalid entry at the end of the traces. An invalid entry
++      // is defined as having an module offset of 0 and a markid of 0.
++      inst_traces.push_back({0, 0});
++      this->module_->inst_traces = std::move(inst_traces);
+     }
+     DCHECK_GE(pc_offset(), code_section_start);
+     module_->code = {code_section_start, pc_offset() - code_section_start};
+@@ -1715,6 +1748,71 @@ class ModuleDecoderImpl : public Decoder {
+     consume_bytes(static_cast<uint32_t>(end_ - start_), nullptr);
+   }
+ 
++  void DecodeInstTraceSection() {
++    TRACE("DecodeInstTrace module+%d\n", static_cast<int>(pc_ - start_));
++    if (!has_seen_unordered_section(kInstTraceSectionCode)) {
++      set_seen_unordered_section(kInstTraceSectionCode);
++
++      // Use an inner decoder so that errors don't fail the outer decoder.
++      Decoder inner(start_, pc_, end_, buffer_offset_);
++
++      std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> inst_traces;
++
++      uint32_t func_count = inner.consume_u32v("number of functions");
++      // Keep track of the previous function index to validate the ordering.
++      int64_t last_func_idx = -1;
++      for (uint32_t i = 0; i < func_count; i++) {
++        uint32_t func_idx = inner.consume_u32v("function index");
++        if (V8_UNLIKELY(int64_t{func_idx} <= last_func_idx)) {
++          inner.errorf("Invalid function index: %d", func_idx);
++          break;
++        }
++        last_func_idx = func_idx;
++
++        uint32_t num_traces = inner.consume_u32v("number of trace marks");
++        TRACE("DecodeInstTrace[%d] module+%d\n", func_idx,
++              static_cast<int>(inner.pc() - inner.start()));
++        // Keep track of the previous offset to validate the ordering.
++        int64_t last_func_off = -1;
++        for (uint32_t j = 0; j < num_traces; ++j) {
++          uint32_t func_off = inner.consume_u32v("function offset");
++
++          uint32_t mark_size = inner.consume_u32v("mark size");
++          uint32_t trace_mark_id = 0;
++          // Build the mark id from the individual bytes.
++          for (uint32_t k = 0; k < mark_size; k++) {
++            trace_mark_id |= inner.consume_u8("trace mark id") << k * 8;
++          }
++          if (V8_UNLIKELY(int64_t{func_off} <= last_func_off)) {
++            inner.errorf("Invalid branch offset: %d", func_off);
++            break;
++          }
++          last_func_off = func_off;
++          TRACE("DecodeInstTrace[%d][%d] module+%d\n", func_idx, func_off,
++                static_cast<int>(inner.pc() - inner.start()));
++          // Store the function index, function offset, and mark id into a
++          // temporary 3-tuple. This will later be translated to a module
++          // offset and  mark id.
++          std::tuple<uint32_t, uint32_t, uint32_t> mark_tuple = {
++              func_idx, func_off, trace_mark_id};
++          inst_traces.push_back(mark_tuple);
++        }
++      }
++      // Extra unexpected bytes are an error.
++      if (V8_UNLIKELY(inner.more())) {
++        inner.errorf("Unexpected extra bytes: %d\n",
++                     static_cast<int>(inner.pc() - inner.start()));
++      }
++      // If everything went well, accept the traces for the module.
++      if (inner.ok()) {
++        this->inst_traces_ = std::move(inst_traces);
++      }
++    }
++
++    // Skip the whole instruction trace section in the outer decoder.
++    consume_bytes(static_cast<uint32_t>(end_ - start_), nullptr);
++  }
++
+   void DecodeBranchHintsSection() {
+     TRACE("DecodeBranchHints module+%d\n", static_cast<int>(pc_ - start_));
+     // Per spec, code metadata sections must precede the Code section. Enforcing
+@@ -3083,6 +3181,12 @@ class ModuleDecoderImpl : public Decoder {
+   // has been found to improve performance a bit over allocating a new {Zone}
+   // each time.
+   Zone init_expr_zone_{&allocator_, "constant expr. zone"};
++
++  // Instruction traces are decoded in DecodeInstTraceSection as a 3-tuple
++  // of the function index, function offset, and mark_id. In DecodeCodeSection,
++  // after the functions have been decoded this is translated to pairs of module
++  // offsets and mark ids.
++  std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> inst_traces_;
+ };
+ 
+ }  // namespace v8::internal::wasm
+diff --git a/src/wasm/module-decoder.cc b/src/wasm/module-decoder.cc
+index d6dbbd0d3a9..51ebb3c9038 100644
+--- a/src/wasm/module-decoder.cc
++++ b/src/wasm/module-decoder.cc
+@@ -64,6 +64,8 @@ const char* SectionName(SectionCode code) {
+       return kExternalDebugInfoString;
+     case kBuildIdSectionCode:
+       return kBuildIdString;
++    case kInstTraceSectionCode:
++      return kInstTraceString;
+     case kBranchHintsSectionCode:
+       return kBranchHintsString;
+     case kCompilationPrioritySectionCode:
+diff --git a/src/wasm/turboshaft-graph-interface.cc b/src/wasm/turboshaft-graph-interface.cc
+index e71a8c78eff..c57ac6dea32 100644
+--- a/src/wasm/turboshaft-graph-interface.cc
++++ b/src/wasm/turboshaft-graph-interface.cc
+@@ -998,6 +998,10 @@ class TurboshaftGraphBuildingInterface
+     }
+   }
+ 
++  void TraceInstruction(FullDecoder* decoder, uint32_t markid) {
++    __ TraceInstruction(markid);
++  }
++
+   void I32Const(FullDecoder* decoder, Value* result, int32_t value) {
+     result->op = __ Word32Constant(value);
+   }
+diff --git a/src/wasm/wasm-constants.h b/src/wasm/wasm-constants.h
+index bc1ec3221e3..cca252d2862 100644
+--- a/src/wasm/wasm-constants.h
++++ b/src/wasm/wasm-constants.h
+@@ -140,6 +140,7 @@ enum SectionCode : int8_t {
+   kDebugInfoSectionCode,            // DWARF section .debug_info
+   kExternalDebugInfoSectionCode,    // Section encoding the external symbol path
+   kBuildIdSectionCode,              // Unique build id to match the symbol file
++  kInstTraceSectionCode,            // Instruction trace section
+   kBranchHintsSectionCode,          // Branch hints section
+   kCompilationPrioritySectionCode,  // Compilation priority section
+   kInstFrequenciesSectionCode,      // Instruction frequencies section
+@@ -155,6 +156,7 @@ enum SectionCode : int8_t {
+ // Names of custom sections.
+ constexpr char kNameString[] = "name";
+ constexpr char kSourceMappingURLString[] = "sourceMappingURL";
++constexpr char kInstTraceString[] = "metadata.code.trace_inst";
+ constexpr char kBranchHintsString[] = "metadata.code.branch_hint";
+ #if V8_CC_GNU
+ // TODO(miladfarca): remove once switched to using Clang.
+diff --git a/src/wasm/wasm-module.cc b/src/wasm/wasm-module.cc
+index 3078999f383..3d8321880e9 100644
+--- a/src/wasm/wasm-module.cc
++++ b/src/wasm/wasm-module.cc
+@@ -458,9 +458,9 @@ int GetSourcePosition(const WasmModule* module, uint32_t func_index,
+ size_t WasmModule::EstimateStoredSize() const {
+   UPDATE_WHEN_CLASS_CHANGES(WasmModule,
+ #if V8_ENABLE_DRUMBRAKE
+-                            872
++                            896
+ #else   // V8_ENABLE_DRUMBRAKE
+-                            840
++                            864
+ #endif  // V8_ENABLE_DRUMBRAKE
+   );
+   return sizeof(WasmModule) +                            // --
+@@ -479,7 +479,8 @@ size_t WasmModule::EstimateStoredSize() const {
+          ContentSize(branch_hints) +                     // --
+          ContentSize(compilation_priorities) +           // --
+          ContentSize(instruction_frequencies) +          // --
+-         ContentSize(call_targets);                      // --
++         ContentSize(call_targets) +                     // --
++         ContentSize(inst_traces);                       // --
+ }
+ 
+ template <class Value>
+@@ -536,9 +537,9 @@ size_t TypeFeedbackStorage::EstimateCurrentMemoryConsumption() const {
+ size_t WasmModule::EstimateCurrentMemoryConsumption() const {
+   UPDATE_WHEN_CLASS_CHANGES(WasmModule,
+ #if V8_ENABLE_DRUMBRAKE
+-                            872
++                            896
+ #else   // V8_ENABLE_DRUMBRAKE
+-                            840
++                            864
+ #endif  // V8_ENABLE_DRUMBRAKE
+   );
+   size_t result = EstimateStoredSize();
+diff --git a/src/wasm/wasm-module.h b/src/wasm/wasm-module.h
+index 8a978ef07e8..a18696ce1fd 100644
+--- a/src/wasm/wasm-module.h
++++ b/src/wasm/wasm-module.h
+@@ -885,6 +885,9 @@ struct V8_EXPORT_PRIVATE WasmModule {
+   mutable std::unordered_map<uint32_t, std::vector<uint32_t>>
+       feedback_slots_to_wire_byte_offsets;
+ 
++  // Pairs of module offsets and mark id.
++  std::vector<std::pair<uint32_t, uint32_t>> inst_traces;
++
+   // TODO(jkummerow): Rename.
+   mutable TypeFeedbackStorage type_feedback;
+ 

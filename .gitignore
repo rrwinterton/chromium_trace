@@ -1,0 +1,9 @@
+# Local gclient / depot_tools / Chromium / V8 checkouts and build artifacts
+.cipd/
+.gclient
+.gclient_entries
+.gclient_previous_sync_commits
+.gcs_entries
+chromium_src/
+depot_tools/
+v8/
